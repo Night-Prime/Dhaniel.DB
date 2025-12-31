@@ -1,0 +1,112 @@
+# Data Flow Scenario: Saving an Object
+
+This document outlines the detailed data flow and component interactions when saving an object (e.g., a key-value pair `{"user_1": "Alice"}`) to the database.
+
+## System Overview
+
+The process involves moving data through several layers of abstraction:
+1.  **Application Layer**: Raw data (Strings/Bytes).
+2.  **Node Layer** ([node.go](file:///Users/mac/Documents/Build%20DB/dal/node.go)): Structural representation of data (Items, Children).
+3.  **Serialization Layer**: Converting structures to raw byte sequences (Slotted Page format).
+4.  **Data Access Layer (DAL)** ([data-access-layer.go](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go)): Managing pages and disk I/O.
+5.  **Disk**: Physical storage ([dhaniel.db](file:///Users/mac/Documents/Build%20DB/dhaniel.db)).
+
+---
+
+## Step-by-Step Flow
+
+### 1. Initialization & Allocation
+**Goal**: Reserve a physical space (Page) for the new data.
+
+1.  **Request**: App calls `db.AllocateEmptyPage()`.
+2.  **Freelist Interaction**:
+    *   DAL asks [Freelist](file:///Users/mac/Documents/Build%20DB/dal/freeelist.go#12-16): "Do we have any recycled pages?"
+    *   **If Yes**: [Freelist](file:///Users/mac/Documents/Build%20DB/dal/freeelist.go#12-16) pops a page ID from `FreePages`.
+    *   **If No**: [Freelist](file:///Users/mac/Documents/Build%20DB/dal/freeelist.go#12-16) increments `MaxPage` and assigns a new high-watermark ID (e.g., `Page 5`).
+3.  **Outcome**: An empty 4KB [page](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#15-19) struct is created in memory, linked to Page ID `5`.
+
+### 2. Object Construction (The Node Layer)
+**Goal**: Wrap the raw data into a database-understandable structure.
+
+1.  **Item Creation**: [newItem("user_1", "Alice")](file:///Users/mac/Documents/Build%20DB/dal/node.go#22-28) creates an [Item](file:///Users/mac/Documents/Build%20DB/dal/node.go#5-9) struct.
+2.  **Node Entry**: This [Item](file:///Users/mac/Documents/Build%20DB/dal/node.go#5-9) is added to a [Node](file:///Users/mac/Documents/Build%20DB/dal/node.go#10-17) struct's `items` slice.
+    *   Start: `Node{ items: [], childNodes: [] }`
+    *   End: `Node{ items: [ {key: "user_1", val: "Alice"} ], childNodes: [] }`
+3.  **State**: The data is still a Go struct, living in the Heap. It is not yet ready for disk.
+
+### 3. Serialization (Converting to Bytes)
+**Goal**: Flatten the Node struct into the 4KB byte array (`page.Data`).
+**File**: [node.go](file:///Users/mac/Documents/Build%20DB/dal/node.go), function [SerializeNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#33-90).
+
+The serialization uses a **Slotted Page** method (filling from both ends):
+
+1.  **Header (Left Side)**:
+    *   Writes [isLeaf](file:///Users/mac/Documents/Build%20DB/dal/node.go#29-32) flag (1 byte) at index 0.
+    *   Writes `itemCount` (2 bytes) at index 1-2.
+2.  **Offsets (Growing Left -> Right)**:
+    *   Calculates the position where "Alice" and "user_1" will be stored.
+    *   Writes the uniform offsets (pointers) after the header.
+3.  **Data (Growing Right <- Left)**:
+    *   The actual key and value bytes are written starting from the **end** of the 4KB buffer.
+    *   `[ ... <Empty Space> ... | len(key) | "user_1" | len(val) | "Alice" ]`
+
+**Visualizing the Buffer**:
+```text
+[Header] [Offset1] [Offset2] ........... <Free Space> ............ ["user_1"] ["Alice"]
+0....... 3........ 5.............................................. 4080...... 4096
+```
+
+### 4. Writing to Disk (The Data Layer)
+**Goal**: Persist the RAM buffer to the file system.
+**File**: [data-access-layer.go](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go), function [WritePageToDisk](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#86-96).
+
+1.  **Offset Calculation**:
+    *   `PhysicalOffset = PageID (5) * PageSize (4096) = 20,480 bytes`.
+2.  **System Call**:
+    *   `os.File.WriteAt(page.Data, 20480)`
+3.  **OS Handling**: The Operating System writes the 4KB buffer to the file [dhaniel.db](file:///Users/mac/Documents/Build%20DB/dhaniel.db) at the correct position.
+
+### 5. Meta & Freelist Sync
+**Goal**: Update the "Global State" of the DB.
+
+1.  **Freelist Save**: `db.WriteFreelist()` is called.
+2.  **Serialization**: The [Freelist](file:///Users/mac/Documents/Build%20DB/dal/freeelist.go#12-16) struct (now knowing `MaxPage` is higher) is serialized into its own page.
+3.  **Persistence**: This meta-page is written to disk, ensuring that if the DB crashes, it remembers that "Page 5" is taken.
+
+---
+
+## Data Flow Diagram
+
+```mermaid
+sequenceDiagram
+    participant App as Application
+    participant Node as Node (Struct)
+    participant FL as Freelist
+    participant Serial as Serializer
+    participant DAL as DataAccessLayer
+    participant Disk as File (dhaniel.db)
+
+    Note over App, Disk: 1. Allocation
+    App->>DAL: Request New Page
+    DAL->>FL: GetNextPage()
+    FL-->>DAL: Returns Page ID (e.g. 5)
+    DAL->>App: Returns Empty Page (Buffer)
+
+    Note over App, Disk: 2. Construction
+    App->>Node: Add Item ("user_1", "Alice")
+    Node-->>Node: Update internal struct
+
+    Note over App, Disk: 3. Serialization
+    App->>Node: SerializeNode(page.Data)
+    Node->>Serial: Flatten struct to bytes
+    Serial-->>Node: Returns populated 4KB Buffer
+
+    Note over App, Disk: 4. Storage
+    App->>DAL: WritePageToDisk(Page 5)
+    DAL->>Disk: os.WriteAt(Buffer, Offset 20480)
+    Disk-->>DAL: Success
+
+    Note over App, Disk: 5. Cleanup
+    App->>DAL: WriteFreelist()
+    DAL->>Disk: Persist updated page counters
+```

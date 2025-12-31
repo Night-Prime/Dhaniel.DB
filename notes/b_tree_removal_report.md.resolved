@@ -1,0 +1,100 @@
+# B-Tree Node Removal and Rebalancing Implementation Report
+
+## Overview
+This report documents the implementation of the removal and rebalancing logic within the B-Tree structure. It details the data flow from the Collection layer down to the Node layer, explaining how keys are deleted and how the tree maintains its balanced properties.
+
+## 1. High-Level Operations: `Collection.Remove`
+The entry point is [collection.go](file:///Users/mac/Documents/Build%20DB/dal/collection.go). The [Remove](file:///Users/mac/Documents/Build%20DB/dal/collection.go#122-172) function orchestrates the entire process:
+1.  **Search**: It locates the target node containing the key using [FindKey](file:///Users/mac/Documents/Build%20DB/dal/node.go#190-201).
+2.  **Deletion Strategy**:
+    - If the key is in a **Leaf Node**, it is removed directly.
+    - If the key is in an **Internal Node**, it finds the *predecessor* (the largest key in the left child's subtree), swaps the key with that predecessor, and then removes the predecessor from its original leaf node.
+3.  **Trace Up**: It maintains a path of `ancestors` and their corresponding `indexes` to traverse back up the tree.
+4.  **Rebalancing Loop**: It iterates upwards from the affected node. If any node becomes [isUnderPopulated](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#242-245), it triggers the [RebalanceRemove](file:///Users/mac/Documents/Build%20DB/dal/node.go#378-420) logic to fix it.
+5.  **Root Adjustment**: If the root becomes empty but has children (after a merge), the root is updated to its only child.
+
+## 2. Node-Level Deletion Functions
+
+### [RemoveItemFromLeaf](file:///Users/mac/Documents/Build%20DB/dal/node.go#280-284)
+This is the simplest case.
+- **Logic**: Removes an item at a specific `index` from the `Items` slice.
+- **Result**: The node is rewritten to disk.
+
+### [RemoveItemFromInternal](file:///Users/mac/Documents/Build%20DB/dal/node.go#285-312)
+Handles deletion when the key is in a non-leaf node.
+- **Logic**:
+    1.  Finds the left child of the key to be removed (`childNodes[index]`).
+    2.  Traverses down the right-most path of that child to find the **predecessor node** (the leaf node with the largest value less than the key).
+    3.  **Swap**: Replaces the key-to-remove in the current node with the last item from the predecessor node.
+    4.  **Delete**: Removes that last item from the predecessor node.
+- **Returns**: A list of `affectedNodes` traversed to find the predecessor. This is crucial for the rebalancing loop in `Collection.Remove` to check for underflow along that specific path.
+
+## 3. Rebalancing Logic ([RebalanceRemove](file:///Users/mac/Documents/Build%20DB/dal/node.go#378-420))
+When a node is [isUnderPopulated](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#242-245) (size < min threshold), this function attempts to restore balance using two strategies: **Rotation** or **Merge**.
+
+### Strategy A: Rotation (Borrowing)
+If a sibling has elements to spare ([canSpareAnElement](file:///Users/mac/Documents/Build%20DB/dal/node.go#429-435)), we borrow one. This is preferred as it doesn't reduce the tree height or require merging pages.
+
+-   **[RotateRight](file:///Users/mac/Documents/Build%20DB/dal/node.go#313-334)**:
+    -   **Scenario**: The left sibling has extras.
+    -   **Action**:
+        1.  Moves the last item of the left sibling up to the parent.
+        2.  Moves the parent's separating item down to the current (underflowed) node.
+        3.  If internal, moves the left sibling's last child to the current node.
+
+-   **[RotateLeft](file:///Users/mac/Documents/Build%20DB/dal/node.go#335-357)**:
+    -   **Scenario**: The right sibling has extras.
+    -   **Action**:
+        1.  Moves the first item of the right sibling up to the parent.
+        2.  Moves the parent's separating item down to the current (underflowed) node.
+        3.  If internal, moves the right sibling's first child to the current node.
+
+### Strategy B: Merge (Coalescing)
+If neither sibling can spare an element, we must merge the node with a sibling. This shrinks the tree width and potentially height.
+
+-   **[Merge](file:///Users/mac/Documents/Build%20DB/dal/node.go#358-377)**:
+    -   **Action**:
+        1.  Combines the **Left Sibling** + **Parent Separator** + **Current Node**.
+        2.  The resulting merged node replaces the Left Sibling.
+        3.  The Current Node page is deleted (freed).
+        4.  The Parent Separator is removed from the parent node (which might trigger rebalancing on the parent in the next loop iteration).
+
+## 4. Helper Functions
+
+-   **[canSpareAnElement()](file:///Users/mac/Documents/Build%20DB/dal/node.go#429-435)**: Checks if [(NodeSize - ElementSize) > MinThreshold](file:///Users/mac/Documents/Build%20DB/dal/collection.go#38-121). Ensures borrowing doesn't cause the lender to underflow.
+-   **[isFirst(index)](file:///Users/mac/Documents/Build%20DB/dal/node.go#421-424)**: Simple check if a node is the first child (index 0). Used to determine if a left sibling exists.
+-   **[isLast(index, parent)](file:///Users/mac/Documents/Build%20DB/dal/node.go#425-428)**: Checks if a node is the last child. Used to determine if a right sibling exists.
+
+## 5. Data Flow Summary
+
+```
+[Call Remove(key)]
+   |
+   v
+[FindKey]: Returns target node & ancestors
+   |
+   v
+[Check Node Type]
+   |--> (Leaf): Call RemoveItemFromLeaf()
+   |
+   |--> (Internal): Call RemoveItemFromInternal()
+             |--> Find Predecessor (descend right)
+             |--> Swap Key with Predecessor
+             |--> Remove Predecessor from Leaf
+             |--> Return Path to Predecessor
+   |
+   v
+[Accumulate Ancestors]: Combine initial path + path to predecessor
+   |
+   v
+[Rebalance Loop] (Bottom-Up)
+   |
+   v
+[Check isUnderPopulated] --(No)--> Continue Up
+   |
+   v (Yes)
+[RebalanceRemove] (Parent, Child)
+   |--> Try Borrow from Left (RotateRight)
+   |--> Try Borrow from Right (RotateLeft)
+   |--> Else Merge (Merge) -> Remove separator from Parent
+```

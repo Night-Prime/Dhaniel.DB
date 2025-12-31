@@ -1,0 +1,85 @@
+# Database Implementation Walkthrough
+
+This document provides a complete overview of your custom Key-Value Database project, explaining the architecture, data flow, and the technical solutions implemented to make it work.
+
+## 1. System Architecture
+
+The database is built on a **B-Tree** structure using a **Paged** storage system.
+
+### Core Components
+*   **Data Access Layer (DAL)** ([dal/data-access-layer.go](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go)):
+    *   **Role**: The "Hardware Interface". It manages the file system ([dhaniel.db](file:///Users/mac/Documents/Build%20DB/dhaniel.db)), reads/writes 4KB pages, and handles the [Freelist](file:///Users/mac/Documents/Build%20DB/dal/freeelist.go#12-16) and [Meta](file:///Users/mac/Documents/Build%20DB/DAL/meta.go#13-17).
+    *   **Key Function**: [GetNode(pageNum)](file:///Users/mac/Documents/Build%20DB/dal/node.go#150-153) - Converts raw page bytes into a usable [Node](file:///Users/mac/Documents/Build%20DB/dal/node.go#15-22) struct.
+*   **Node** ([dal/node.go](file:///Users/mac/Documents/Build%20DB/dal/node.go)):
+    *   **Role**: The "Logical Unit". Represents a B-Tree node containing Items (Key-Value pairs) and Children pointers.
+    *   **Key Function**: [SerializeNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#38-95) / [DeserializeNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#96-135) - Marshals the struct into the custom "Slotted Page" binary format.
+*   **Meta** ([dal/meta.go](file:///Users/mac/Documents/Build%20DB/dal/meta.go)):
+    *   **Role**: The "Registry". Stored on **Page 0**, it tracks the `Root` page number and the [Freelist](file:///Users/mac/Documents/Build%20DB/dal/freeelist.go#12-16) page number.
+*   **Freelist** ([dal/freeelist.go](file:///Users/mac/Documents/Build%20DB/dal/freeelist.go)):
+    *   **Role**: The "Recycler". Tracks which pages are empty so they can be reused before growing the file size.
+
+---
+
+## 2. Data Flow: The Lifecycle of a Request
+
+### A. Saving Data (Write Path)
+*Note: While implemented in logic, the current [main.go](file:///Users/mac/Documents/Build%20DB/main.go) manually bootstraps a node rather than using a full `Put` API.*
+
+1.  **Allocation**: `dal.AllocateEmptyPage()` reserves a new Page ID (e.g., Page 2).
+2.  **Construction**: A [Node](file:///Users/mac/Documents/Build%20DB/dal/node.go#15-22) struct is created in memory, and `Items` (Key="Key1", Value="Value1") are appended.
+3.  **Linkage**: `node.DataLayer = db` is assigned so the Node knows how to talk to the disk.
+4.  **Serialization**: `node.SerializeNode` converts the struct into a 4KB byte block.
+    *   **Format**: `[Header] [Offsets...] ..... [Values] [Keys]`
+5.  **Persistence**: `db.WriteNode(node)` writes the 4KB block to the file at `Offset = PageNum * 4096`.
+6.  **Meta Update**: The [Meta](file:///Users/mac/Documents/Build%20DB/DAL/meta.go#13-17) page is updated to point `Root = 2`.
+
+### B. Retrieving Data (Read Path)
+This is what your [main.go](file:///Users/mac/Documents/Build%20DB/main.go) executes:
+
+1.  **Initialization**: `db.NewDataLayer(...)` opens the file.
+2.  **Fetch Root**: `db.GetNode(db.Meta.Root)` reads Page 2.
+    *   **Deserialization**: `node.DeserializeNode` reads the bytes, parsing the header and offsets to reconstruct the `Items` slice.
+    *   **Fix Applied**: We explicitly set `node.DataLayer = db` here. Without this, the node is "orphaned" and cannot fetch its children (causing a nil pointer panic).
+3.  **Search**: `node.FindKey([]byte("Key1"))` is called.
+    *   **Local Search**: [FindKeyinNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#154-168) scans the items in the loaded node.
+    *   **Traversal**: If not found, it uses [DataLayer](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#20-28) to recursively load child pages ([GetNode(childID)](file:///Users/mac/Documents/Build%20DB/dal/node.go#150-153)).
+4.  **Result**: The Key/Value is returned and printed.
+
+---
+
+## 3. Challenges & Solutions
+
+We encountered and solved three critical issues to get [main.go](file:///Users/mac/Documents/Build%20DB/main.go) running:
+
+### Issue #1: The "Nil Pointer" Panic
+*   **Symptom**: `panic: runtime error: invalid memory address or nil pointer dereference` inside [GetNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#150-153).
+*   **Reason**: When a Node was loaded from disk, it was just data. It had no reference to the [DataLayer](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#20-28) object, so it couldn't recursively load children.
+*   **Solution**: We updated [GetNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#150-153) to explicitly assign the reference:
+    ```go
+    node := NewEmptyNode()
+    node.DeserializeNode(p.Data)
+    node.DataLayer = dal // <--- The Fix
+    ```
+
+### Issue #2: The "Infinite Recursion" Stack Overflow
+*   **Symptom**: `fatal error: stack overflow`
+*   **Reason**: The database started empty (`Root = 0`). The code tried to read **Page 0** (Metadata) as a **Node**. The bytes on Page 0 were interpreted as a Node pointing to Child 0, causing [GetNode(0)](file:///Users/mac/Documents/Build%20DB/dal/node.go#150-153) to call [GetNode(0)](file:///Users/mac/Documents/Build%20DB/dal/node.go#150-153) forever.
+*   **Solution**: We added **Bootstrap Logic** in [main.go](file:///Users/mac/Documents/Build%20DB/main.go). If `Root == 0`, we create a brand new Node, write it to a new Page (e.g., Page 2), and update `Meta.Root` to point to it.
+
+### Issue #3: The Bounds Check Crash
+*   **Symptom**: `panic: slice bounds out of range` during deserialization.
+*   **Reason**:
+    1.  **Serialization Bug**: We were checking `offset` based only on Key/Value lengths, forgetting the **2-byte length header** for the key itself.
+    2.  **Deserialization Bug**: We were reading 2 bytes for length, but only advancing the pointer by 1 byte.
+*   **Solution**:
+    *   Changed offset calculation in [SerializeNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#38-95): `- 2` became `- 4`.
+    *   Changed pointer advance in [DeserializeNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#96-135): `offset += 1` became `offset += 2`.
+
+---
+
+## 4. Current State
+Your project now successfully:
+1.  **Bootstraps** a new database if the file is empty.
+2.  **Writes** a root node with "Key1" -> "Value1".
+3.  **Reads** the root node back from disk.
+4.  **Finds** the key and prints the value correctly.

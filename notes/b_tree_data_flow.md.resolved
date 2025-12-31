@@ -1,0 +1,136 @@
+# B-Tree and Collection Data Flow Documentation
+
+This document explains the internal data flow and architectural implementation of the B-Tree based indexing system and Collections.
+
+## 1. System Architecture Overview
+
+The system is built on a **Data Access Layer (DAL)** that manages persistent storage using a paged file structure. The core indexing structure is a **B-Tree**.
+
+### Core Components
+*   **DataLayer ([dal/data-access-layer.go](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go))**: The lowest level manager. It handles:
+    *   File I/O (Read/WriteAt).
+    *   Page Management (Allocation, Freeing).
+    *   Metadata (Root pointer, Freelist pointer).
+*   **Page ([dal/data-access-layer.go](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go))**: A fixed-size block of data (e.g., 4KB) on the disk. Identified by a [pgNum](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#13-14).
+*   **Node ([dal/node.go](file:///Users/mac/Documents/Build%20DB/dal/node.go))**: A B-Tree node that lives inside a page. It contains:
+    *   **Items**: Key-Value pairs.
+    *   **ChildNodes**: Pointers (Page IDs) to children nodes (if not a leaf).
+*   **Collection ([dal/collection.go](file:///Users/mac/Documents/Build%20DB/dal/collection.go))**: A logical grouping of data. It holds a reference to a `root` page ID of a B-Tree.
+
+---
+
+## 2. Physical Layout on Disk
+
+The database file is a sequence of **Pages**.
+
+| Page 0 | Page 1 | Page 2 ... | Page N |
+| :--- | :--- | :--- | :--- |
+| **Meta** | **Freelist** | Node / Unused | Node / Unused |
+
+1.  **Meta Page (Page 0)**:
+    *   Stores global state: `Root` (orphaned in multi-collection logic, but used as default) and `freelistPage` ID.
+    *   Loaded immediately on startup.
+2.  **Freelist Page**:
+    *   Tracks which pages are free to be reused and the maximum page count.
+    *   Ensures we recycle space when nodes are deleted or moved.
+
+---
+
+## 3. Data Flow: Initialization
+
+When [NewDataLayer](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#42-92) is called:
+1.  **File Open**: The DB file is opened (or created).
+2.  **Meta Check**:
+    *   If file exists: It reads Page 0 to load the [Meta](file:///Users/mac/Documents/Build%20DB/dal/meta.go#13-17) struct (finding the Freelist page ID).
+    *   If new: It creates a new [Freelist](file:///Users/mac/Documents/Build%20DB/dal/freeelist.go#12-16), allocates Page 1 for it, and writes an initial [Meta](file:///Users/mac/Documents/Build%20DB/dal/meta.go#13-17) to Page 0.
+3.  **Freelist Load**: It reads the Freelist page to memory so allocations can happen quickly.
+
+---
+
+## 4. Data Flow: Creating Logic (Collection)
+
+A [Collection](file:///Users/mac/Documents/Build%20DB/dal/collection.go#5-11) is essentially a wrapper around a B-Tree Root.
+*   **Code**: `dal.NewCollection(name, root)`
+*   It doesn't create disk structures immediately. It just prepares a struct with a `root` Page ID.
+*   If `root == 0`, it implies an empty or new collection that will create its first node upon the first insert.
+
+---
+
+## 5. Data Flow: Insertion ([Put](file:///Users/mac/Documents/Build%20DB/dal/collection.go#38-121))
+
+The insertion process (`collection.Put(key, value)`) is the most complex part, involving traversal, insertion, and potential tree balancing (splitting).
+
+### Step 1: Traversal to Leaf
+The system must find the correct leaf node where the key belongs.
+*   **Entry**: `Collection.Put` calls `root.FindKey(key, false)`.
+*   **Recursive Descent** ([FindKeyHelper](file:///Users/mac/Documents/Build%20DB/dal/node.go#202-227)):
+    1.  Starts at the root.
+    2.  Checks [FindKeyinNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#175-189): Performs a linear scan (or binary search) inside the loaded node's `Items` to see if the key exists or where it should go.
+    3.  **Intermediate Node**: If the key isn't found and we aren't at a leaf, it identifies the correct child index and calls [GetNode(childID)](file:///Users/mac/Documents/Build%20DB/dal/node.go#171-174) to load the child page from disk.
+    4.  **Leaf Node**: If we reach a leaf, this is our target.
+*   **Return**: Returns the path (`ancestors` list) and the target leaf node.
+
+### Step 2: Key Insertion
+*   **Update**: If key exists, correct value is overwritten.
+*   **Append**: If key is new, `node.addItem` inserts the Item into the `Items` slice at the correct sorted position.
+*   **Persist**: `node.WriteNode` is called to save the modified leaf node to disk immediately.
+
+### Step 3: Handling Overflows (Splitting)
+After insertion, the flow checks if the node has grown too large ([isOverPopulated](file:///Users/mac/Documents/Build%20DB/dal/node.go#241-245)).
+
+**The Split Algorithm ([splitNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#253-279))**:
+If a node size > [MaxThreshold](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#230-233):
+1.  **Find Median**: Determines the split index (middle of the data).
+2.  **Create Right Sibling**: A new Node is allocated ([NewNode](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#261-269)).
+    *   The right half of `Items` is moved to this new node.
+    *   The right half of `childNodes` (if any) is moved to this new node.
+3.  **Promote Middle**: The middle item is pulled out to be promoted to the parent.
+4.  **Update Parent**:
+    *   The parent node receives the Promoted Item.
+    *   The parent updates its `childNodes` to include the new Right Sibling's Page ID.
+5.  **Persist**: The Left Node (original), Right Node (new), and Parent Node are all written to disk.
+
+**Upward Propagation**:
+*   This check repeats up the `ancestors` stack.
+*   If the parent becomes overpopulated due to the promoted key, the parent itself is split.
+
+### Step 4: Root Split (Tree Growth)
+If the **Root** itself splits:
+1.  A new Root Node is created.
+2.  The old Root becomes a child of this new Root.
+3.  The tree height increases by 1.
+4.  The [Collection](file:///Users/mac/Documents/Build%20DB/dal/collection.go#5-11) struct is updated with the new Root Page ID.
+
+---
+
+## 6. Data Flow: Search ([Find](file:///Users/mac/Documents/Build%20DB/dal/collection.go#20-37))
+
+The search operation is a read-only traversal.
+
+1.  **Entry**: `collection.Find(key)`.
+2.  **Root Access**: Loads the root node from the pre-cached `root` Page ID.
+3.  **Search Logic** ([FindKey](file:///Users/mac/Documents/Build%20DB/dal/node.go#190-201)):
+    *   Checks current node items.
+    *   If found: Return item.
+    *   If not found & Leaf: Return `nil` (Key doesn't exist).
+    *   If not found & Internal: Load child node corresponding to the key range and repeat.
+4.  **Result**: Returns the [Item](file:///Users/mac/Documents/Build%20DB/dal/node.go#10-14) (Key and Value) directly.
+
+---
+
+## 7. Serialization (The "Wire" Format)
+
+When [WriteNode](file:///Users/mac/Documents/Build%20DB/dal/data-access-layer.go#191-209) or `ReadNode` happens, data transforms between Go structs and raw bytes.
+
+**Serialization ([SerializeNode](file:///Users/mac/Documents/Build%20DB/dal/node.go#59-116))**:
+*   **Header**:
+    *   `IsLeaf` (1 byte): 1 if leaf, 0 if internal.
+    *   `ItemCount` (2 bytes): Number of items in node.
+*   **Body** (for each item):
+    *   `ChildPageID` (8 bytes): *Only if internal node*. The pointer to the child to the left of this item.
+    *   `KeyOffset` (2 bytes): Where the key starts in the page.
+    *   `KeyLength` (1 byte) + Key Bytes.
+    *   `ValueLength` (1 byte) + Value Bytes.
+*   **Final Pointer**: Internal nodes have one extra ChildPageID at the end (the "rightmost" child).
+
+**Deserialization**: Reverses this process to reconstruct the [Node](file:///Users/mac/Documents/Build%20DB/dal/node.go#15-22) struct in memory.

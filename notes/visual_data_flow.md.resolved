@@ -1,0 +1,130 @@
+# Visual Data Flow Documentation
+
+This document provides visual representations of the system architecture and data flow for the B-Tree database implementation.
+
+## 1. High-Level Architecture
+
+This diagram shows how the components interact from the User's application down to the physical disk.
+
+```mermaid
+graph TD
+    UserApp[User Application] --> Collection[Collection Structural Wrapper]
+    
+    subgraph "In-Memory / Logic Layer"
+        Collection --> RootNode[Root Node B-Tree]
+        RootNode --> ChildNodes[Child Nodes]
+        ChildNodes --> LeafNodes[Leaf Nodes]
+    end
+    
+    subgraph "Data Access Layer (DAL)"
+        RootNode -.-> |Read/Write| DAL[Data Access Layer]
+        DAL --> Cache[Page Cache/Manager]
+        DAL --> Meta[Meta Data Manager]
+        DAL --> FreeList[FreeList Manager]
+    end
+    
+    subgraph "Physical Storage"
+        DAL ==> |IO Operations| DiskFile[(Database File .db)]
+        DiskFile -- Pages --> DAL
+    end
+```
+
+## 2. The Insert Journey (Saving Data)
+
+This sequence diagram illustrates what happens when you call `collection.Put("key", "value")`. it covers the path from creating the item to persisting it on disk, including the split logic for balancing the tree.
+
+```mermaid
+sequenceDiagram
+    participant App as App/User
+    participant Col as Collection
+    participant Root as Root Node
+    participant Node as Target Node
+    participant DAL as Data Layer
+    participant Disk as Disk File
+
+    App->>Col: Put(key, value)
+    Col->>Col: newItem(key, value)
+    
+    %% Traversal Phase
+    Col->>Root: FindKey(key) (Traversal)
+    loop Until Leaf Found
+        Root->>Root: FindKeyinNode(key)
+        opt Child Needed
+            Root->>DAL: GetNode(childPageID)
+            DAL->>Disk: Read Page
+            Disk-->>DAL: Page Data
+            DAL-->>Root: Child Node
+        end
+    end
+    Root-->>Col: Returns Target Leaf Node & Ancestors
+    
+    %% Insertion Phase
+    Col->>Node: addItem(item)
+    Node->>Node: Insert into sorted slice
+    
+    %% Persistence Phase (Initial)
+    Col->>Node: WriteNode()
+    Node->>Node: SerializeNode() -> Byte Array
+    Node->>DAL: WritePageToDisk()
+    DAL->>Disk: Write At Offset
+    
+    %% Split / Balance Phase
+    loop Check Ancestors Upwards
+        Col->>Node: isOverPopulated()?
+        alt Yes: Node is Full
+            Node->>DAL: NewNode() (Right Sibling)
+            Node->>Node: splitNode()
+            note right of Node: 1. Move half items to Sibling<br/>2. Promote middle item to Parent
+            
+            Node->>DAL: WriteNode(Sibling)
+            DAL->>Disk: Write Sibling Page
+            
+            Node->>DAL: WriteNode(Original)
+            DAL->>Disk: Write Original Page
+            
+            Node->>DAL: WriteNode(Parent)
+            DAL->>Disk: Write Parent Page
+        end
+    end
+    
+    Col-->>App: Success (nil)
+```
+
+## 3. The Retrieval Journey (Searching)
+
+This diagram shows how `collection.Find("key")` locates and retrieves data.
+
+```mermaid
+sequenceDiagram
+    participant App as App/User
+    participant Col as Collection
+    participant Node as B-Tree Node
+    participant DAL as Data Layer
+    participant Disk as Disk File
+
+    App->>Col: Find(key)
+    Col->>DAL: GetNode(RootPageID)
+    DAL->>Disk: Read Page 0 (Meta) -> Root ID
+    Disk-->>DAL: Page Data
+    DAL-->>Col: Root Node
+    
+    loop Traversal
+        Col->>Node: FindKey(key)
+        Node->>Node: Comparison (Binary/Linear Search)
+        
+        alt Found in current Node
+            Node-->>Col: Return Item
+        else Not Found
+            alt Is Leaf?
+                Node-->>Col: Return nil (Not Found)
+            else Is Internal Node?
+                Node->>DAL: GetNode(ChildID)
+                DAL->>Disk: Read Child Page
+                Disk-->>DAL: Page Data
+                DAL-->>Node: Next Child Node
+            end
+        end
+    end
+    
+    Col-->>App: Return Item (Key, Value)
+```
